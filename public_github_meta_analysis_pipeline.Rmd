@@ -1,5 +1,6 @@
 ---
 title: "Maternal and Early-Life Nutritional Supplementation and Allergic Outcomes: Meta-analysis Pipeline"
+author: "Eduard Flores Ventura"
 date: "`r format(Sys.Date(), '%d %B %Y')`"
 output:
   html_document:
