@@ -1,0 +1,12 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+authors:
+  - family-names: "Flores Ventura"
+    given-names: "Eduard"
+title: "EFV1995/infant-allergy-supplementation-meta-analysis: Version 1.0.0"
+version: "v1.0.0"
+doi: "10.5281/zenodo.20159644"
+date-released: "2026-05-13"
+repository-code: "https://github.com/EFV1995/infant-allergy-supplementation-meta-analysis"
+license: "MIT"
+type: software
