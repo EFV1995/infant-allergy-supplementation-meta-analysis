@@ -1,0 +1,1097 @@
+---
+title: "Maternal and Early-Life Nutritional Supplementation and Allergic Outcomes: Meta-analysis Pipeline"
+date: "`r format(Sys.Date(), '%d %B %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+    theme: flatly
+params:
+  data_path: "data/MA_ready_infant_supplementation_allergy.xlsx"
+  output_dir: "outputs"
+  install_missing_packages: false
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.width = 10,
+  fig.height = 7,
+  dpi = 300
+)
+
+set.seed(1234)
+```
+
+# Packages
+
+```{r packages}
+required_packages <- c(
+  "readxl",
+  "dplyr",
+  "tidyr",
+  "stringr",
+  "purrr",
+  "janitor",
+  "metafor",
+  "clubSandwich",
+  "ggplot2",
+  "forcats",
+  "writexl",
+  "gt",
+  "scales"
+)
+
+missing_packages <- required_packages[
+  !vapply(required_packages, requireNamespace, logical(1), quietly = TRUE)
+]
+
+if (length(missing_packages) > 0) {
+  if (isTRUE(params$install_missing_packages)) {
+    install.packages(missing_packages)
+  } else {
+    stop(
+      "Install missing packages before rendering: ",
+      paste(missing_packages, collapse = ", "),
+      call. = FALSE
+    )
+  }
+}
+
+library(readxl)
+library(dplyr)
+library(tidyr)
+library(stringr)
+library(purrr)
+library(janitor)
+library(metafor)
+library(clubSandwich)
+library(ggplot2)
+library(forcats)
+library(writexl)
+library(gt)
+library(scales)
+```
+
+# Import data
+
+```{r import, echo=FALSE, include=FALSE}
+file_path <- params$data_path
+
+raw <- readxl::read_excel(file_path) %>%
+  janitor::clean_names()
+```
+
+```{r output-directory, echo=FALSE}
+output_dir <- params$output_dir
+
+if (!dir.exists(output_dir)) {
+  dir.create(output_dir, recursive = TRUE)
+}
+
+dir.create(file.path(output_dir, "figures"), showWarnings = FALSE, recursive = TRUE)
+dir.create(file.path(output_dir, "tables"), showWarnings = FALSE, recursive = TRUE)
+```
+
+# Data checks
+
+```{r expected-variables}
+expected_vars <- c(
+  "study_id",
+  "doi",
+  "authors",
+  "publication_year",
+  "study_name",
+  "supplement_type",
+  "supplement_timing",
+  "population_type",
+  "control",
+  "intervention",
+  "followup_months",
+  "outcome_family",
+  "exact_outcome",
+  "effect_type_raw",
+  "effect_value_raw",
+  "ci_lower_raw",
+  "ci_upper_raw",
+  "n_control",
+  "n_treatment",
+  "control_percent",
+  "treatment_percent",
+  "notes",
+  "analysis_effect_type",
+  "control_events",
+  "treatment_events",
+  "computed_rr_from_percent",
+  "computed_or_from_percent",
+  "effect_for_analysis",
+  "log_effect",
+  "se_log_effect",
+  "variance",
+  "followup_group",
+  "include_primary_binary"
+)
+
+missing_vars <- setdiff(expected_vars, names(raw))
+extra_vars <- setdiff(names(raw), expected_vars)
+
+list(
+  missing_variables = missing_vars,
+  extra_variables = extra_vars
+)
+```
+
+# Transform effect sizes
+
+```{r clean-transform}
+dat0 <- raw %>%
+  mutate(row_number_tmp = row_number()) %>%
+  mutate(
+    across(where(is.character), ~ stringr::str_squish(.x)),
+    across(where(is.character), ~ na_if(.x, "")),
+    publication_year = as.numeric(publication_year),
+    n_control = as.numeric(n_control),
+    n_treatment = as.numeric(n_treatment),
+    effect_value_raw = as.numeric(effect_value_raw),
+    ci_lower_raw = as.numeric(ci_lower_raw),
+    ci_upper_raw = as.numeric(ci_upper_raw),
+    control_percent = as.numeric(control_percent),
+    treatment_percent = as.numeric(treatment_percent),
+    control_events = as.numeric(control_events),
+    treatment_events = as.numeric(treatment_events),
+    effect_for_analysis = as.numeric(effect_for_analysis),
+    log_effect = as.numeric(log_effect),
+    se_log_effect = as.numeric(se_log_effect),
+    variance = as.numeric(variance),
+    followup_months_numeric = suppressWarnings(as.numeric(followup_months)),
+    include_primary_binary = toupper(include_primary_binary)
+  ) %>%
+  mutate(
+    supplement_type = case_when(
+      str_detect(str_to_lower(supplement_type), "omega|fish|dha|lcpufa|n-3") ~ "Omega-3",
+      str_detect(str_to_lower(supplement_type), "probiotic") ~ "Probiotic",
+      str_detect(str_to_lower(supplement_type), "prebiotic") ~ "Prebiotic",
+      str_detect(str_to_lower(supplement_type), "vitamin") ~ "Vitamin D",
+      str_detect(str_to_lower(supplement_type), "egg") ~ "Egg",
+      TRUE ~ supplement_type
+    ),
+    followup_group = case_when(
+      !is.na(followup_group) ~ followup_group,
+      !is.na(followup_months_numeric) & followup_months_numeric <= 12 ~ "≤12 mo",
+      !is.na(followup_months_numeric) & followup_months_numeric > 12 &
+        followup_months_numeric <= 36 ~ "2–3 y",
+      !is.na(followup_months_numeric) & followup_months_numeric > 36 &
+        followup_months_numeric <= 72 ~ "5–6 y",
+      !is.na(followup_months_numeric) & followup_months_numeric > 72 ~ ">6 y",
+      TRUE ~ "Mixed/unclear"
+    ),
+    followup_group = factor(
+      followup_group,
+      levels = c("≤12 mo", "2–3 y", "5–6 y", ">6 y", "Mixed/unclear")
+    ),
+    study_label = paste0(authors, " (", publication_year, ")"),
+    effect_type_clean = str_to_lower(effect_type_raw),
+    effect_type_clean = str_replace_all(effect_type_clean, "\\s+", " "),
+    effect_metric_group = case_when(
+      str_detect(effect_type_clean, "\\bor\\b|odds ratio") ~ "OR",
+      str_detect(effect_type_clean, "\\brr\\b|risk ratio|relative risk") ~ "RR",
+      str_detect(effect_type_clean, "\\bhr\\b|hazard ratio") ~ "HR",
+      str_detect(effect_type_clean, "ir|incidence|rate ratio|negative binomial") ~ "Rate ratio",
+      str_detect(effect_type_clean, "percentage|percent") ~ "RR_from_percent",
+      !is.na(effect_for_analysis) & !is.na(log_effect) & !is.na(se_log_effect) ~ "Provided",
+      TRUE ~ "Other"
+    )
+  )
+```
+
+```{r parent-trial-id}
+dat0 <- dat0 %>%
+  mutate(
+    parent_trial_id = case_when(
+      str_detect(str_to_lower(paste(study_id, study_name, authors, sep = " ")), "domino|palmer|best") ~ "DOMInO",
+      str_detect(str_to_lower(paste(study_id, study_name, authors, sep = " ")), "copsac|chawes|bisgaard") ~ "COPSAC2010",
+      str_detect(str_to_lower(paste(study_id, study_name, authors, sep = " ")), "vdaart|litonjua|chen") ~ "VDAART",
+      str_detect(str_to_lower(paste(study_id, study_name, authors, sep = " ")), "pact|dotterud|simpson") ~ "PACT",
+      str_detect(str_to_lower(paste(study_id, study_name, authors, sep = " ")), "furuhjelm") ~ "Furuhjelm_Sweden_fish_oil",
+      TRUE ~ as.character(study_id)
+    )
+  )
+```
+
+```{r compute-ratio-effects}
+ratio_metrics <- c("OR", "RR", "HR", "Rate ratio", "Provided")
+
+dat_ratio <- dat0 %>%
+  filter(effect_metric_group %in% ratio_metrics) %>%
+  mutate(
+    valid_ratio = !is.na(effect_value_raw) &
+      !is.na(ci_lower_raw) &
+      !is.na(ci_upper_raw) &
+      effect_value_raw > 0 &
+      ci_lower_raw > 0 &
+      ci_upper_raw > 0 &
+      ci_upper_raw > ci_lower_raw,
+    yi_recomputed = case_when(
+      valid_ratio ~ log(effect_value_raw),
+      !is.na(log_effect) ~ log_effect,
+      TRUE ~ NA_real_
+    ),
+    sei_recomputed = case_when(
+      valid_ratio ~ (log(ci_upper_raw) - log(ci_lower_raw)) / 3.92,
+      !is.na(se_log_effect) ~ se_log_effect,
+      TRUE ~ NA_real_
+    ),
+    vi_recomputed = sei_recomputed^2,
+    analysis_effect_type_final = effect_metric_group
+  )
+```
+
+```{r compute-percent-effects}
+dat_percent <- dat0 %>%
+  filter(effect_metric_group == "RR_from_percent") %>%
+  mutate(
+    control_events_recomputed = if_else(
+      !is.na(n_control) & !is.na(control_percent),
+      round(n_control * control_percent / 100),
+      NA_real_
+    ),
+    treatment_events_recomputed = if_else(
+      !is.na(n_treatment) & !is.na(treatment_percent),
+      round(n_treatment * treatment_percent / 100),
+      NA_real_
+    ),
+    control_non_events_recomputed = n_control - control_events_recomputed,
+    treatment_non_events_recomputed = n_treatment - treatment_events_recomputed,
+    valid_percent = !is.na(n_control) &
+      !is.na(n_treatment) &
+      !is.na(control_events_recomputed) &
+      !is.na(treatment_events_recomputed) &
+      n_control > 0 &
+      n_treatment > 0 &
+      control_events_recomputed >= 0 &
+      treatment_events_recomputed >= 0 &
+      control_events_recomputed <= n_control &
+      treatment_events_recomputed <= n_treatment
+  )
+
+dat_percent_valid <- dat_percent %>%
+  filter(valid_percent)
+
+if (nrow(dat_percent_valid) > 0) {
+  es_percent <- metafor::escalc(
+    measure = "RR",
+    ai = treatment_events_recomputed,
+    bi = treatment_non_events_recomputed,
+    ci = control_events_recomputed,
+    di = control_non_events_recomputed,
+    data = dat_percent_valid,
+    add = 0.5,
+    to = "only0"
+  ) %>%
+    as.data.frame() %>%
+    mutate(
+      row_number_tmp = dat_percent_valid$row_number_tmp,
+      yi_recomputed = yi,
+      sei_recomputed = sqrt(vi),
+      vi_recomputed = vi,
+      analysis_effect_type_final = "RR_from_percent"
+    ) %>%
+    select(
+      row_number_tmp,
+      yi_recomputed,
+      sei_recomputed,
+      vi_recomputed,
+      analysis_effect_type_final
+    )
+
+  dat_percent <- dat_percent %>%
+    left_join(es_percent, by = "row_number_tmp")
+} else {
+  dat_percent <- dat_percent %>%
+    mutate(
+      yi_recomputed = NA_real_,
+      sei_recomputed = NA_real_,
+      vi_recomputed = NA_real_,
+      analysis_effect_type_final = "RR_from_percent"
+    )
+}
+```
+
+```{r assemble-analysis-dataset}
+dat_other <- dat0 %>%
+  filter(!effect_metric_group %in% c(ratio_metrics, "RR_from_percent")) %>%
+  mutate(
+    yi_recomputed = NA_real_,
+    sei_recomputed = NA_real_,
+    vi_recomputed = NA_real_,
+    analysis_effect_type_final = effect_metric_group
+  )
+
+dat_es <- bind_rows(dat_ratio, dat_percent, dat_other) %>%
+  mutate(
+    unique_effect_id = row_number(),
+    yi = coalesce(yi_recomputed, log_effect),
+    sei = coalesce(sei_recomputed, se_log_effect),
+    vi = coalesce(vi_recomputed, variance),
+    effect_final = exp(yi),
+    ci_lower_final = exp(yi - 1.96 * sei),
+    ci_upper_final = exp(yi + 1.96 * sei),
+    computable = !is.na(yi) &
+      !is.na(sei) &
+      !is.na(vi) &
+      is.finite(yi) &
+      is.finite(sei) &
+      is.finite(vi) &
+      vi > 0
+  )
+
+primary_dat <- dat_es %>%
+  filter(
+    computable,
+    include_primary_binary == "Y"
+  ) %>%
+  mutate(
+    outcome_family = factor(outcome_family),
+    supplement_type = factor(supplement_type),
+    followup_group = fct_drop(followup_group),
+    study_id = factor(study_id),
+    parent_trial_id = factor(parent_trial_id)
+  )
+```
+
+# Evidence-base summary
+
+```{r evidence-base-summary}
+evidence_summary <- tibble(
+  extracted_effect_size_rows = nrow(dat_es),
+  computable_effect_size_rows = sum(dat_es$computable, na.rm = TRUE),
+  primary_quantitative_rows = nrow(primary_dat),
+  unique_study_identifiers = n_distinct(dat_es$study_id),
+  unique_parent_trial_identifiers = n_distinct(dat_es$parent_trial_id),
+  publication_records = n_distinct(dat_es$authors, dat_es$publication_year),
+  first_publication_year = min(dat_es$publication_year, na.rm = TRUE),
+  last_publication_year = max(dat_es$publication_year, na.rm = TRUE)
+)
+
+evidence_summary
+```
+
+```{r publication-list}
+publication_list <- dat_es %>%
+  distinct(authors, publication_year, citation = study_label) %>%
+  arrange(publication_year, authors)
+
+publication_list
+```
+
+```{r parent-trials-shared-cohorts}
+shared_parent_trials <- dat_es %>%
+  filter(parent_trial_id %in% c(
+    "DOMInO",
+    "COPSAC2010",
+    "VDAART",
+    "PACT",
+    "Furuhjelm_Sweden_fish_oil"
+  )) %>%
+  distinct(parent_trial_id, authors, publication_year, study_name, supplement_type) %>%
+  arrange(parent_trial_id, publication_year)
+
+shared_parent_trials
+```
+
+# Descriptive counts
+
+```{r descriptive-counts}
+supplement_counts <- primary_dat %>%
+  count(supplement_type, sort = TRUE)
+
+outcome_counts <- primary_dat %>%
+  count(outcome_family, sort = TRUE)
+
+followup_counts <- primary_dat %>%
+  count(followup_group, sort = TRUE)
+
+list(
+  supplement_counts = supplement_counts,
+  outcome_counts = outcome_counts,
+  followup_counts = followup_counts
+)
+```
+
+# Evidence map
+
+```{r evidence-map-data}
+evidence_map_data <- primary_dat %>%
+  filter(
+    !is.na(supplement_type),
+    !is.na(outcome_family),
+    !is.na(followup_group),
+    supplement_type != "",
+    outcome_family != "",
+    followup_group != ""
+  ) %>%
+  count(supplement_type, outcome_family, followup_group, name = "n_effects")
+```
+
+```{r evidence-map-plot, fig.width=11, fig.height=8}
+evidence_map_plot <- ggplot(
+  evidence_map_data,
+  aes(x = supplement_type, y = outcome_family, size = n_effects)
+) +
+  geom_point(alpha = 0.75) +
+  facet_wrap(~ followup_group) +
+  scale_size_continuous(range = c(2, 10)) +
+  labs(
+    title = "Evidence map of computable effect estimates",
+    x = "Supplement type",
+    y = "Outcome family",
+    size = "Effect sizes"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    axis.text.x = element_text(angle = 35, hjust = 1),
+    plot.title = element_text(face = "bold")
+  )
+
+evidence_map_plot
+
+ggsave(
+  filename = file.path(output_dir, "figures", "evidence_map.png"),
+  plot = evidence_map_plot,
+  width = 11,
+  height = 8,
+  dpi = 300,
+  bg = "white"
+)
+```
+
+# Model helper functions
+
+```{r helper-functions}
+format_p <- function(p) {
+  ifelse(
+    is.na(p),
+    "NR",
+    ifelse(p < 0.001, "<0.001", sprintf("%.3f", p))
+  )
+}
+
+fit_re_model <- function(data) {
+  if (nrow(data) < 2) return(NULL)
+
+  metafor::rma(
+    yi = yi,
+    vi = vi,
+    data = data,
+    method = "REML"
+  )
+}
+
+summarise_model <- function(data, analysis_label, supplement = NA_character_,
+                            outcome = NA_character_, followup = NA_character_) {
+  model <- fit_re_model(data)
+
+  if (is.null(model)) {
+    return(tibble(
+      analysis_label = analysis_label,
+      supplement_type = supplement,
+      outcome_family = outcome,
+      followup_group = followup,
+      k = nrow(data),
+      estimate = NA_real_,
+      ci_lower = NA_real_,
+      ci_upper = NA_real_,
+      p_value = NA_real_,
+      tau2 = NA_real_,
+      i2 = NA_real_,
+      q_p_value = NA_real_
+    ))
+  }
+
+  tibble(
+    analysis_label = analysis_label,
+    supplement_type = supplement,
+    outcome_family = outcome,
+    followup_group = followup,
+    k = model$k,
+    estimate = exp(as.numeric(model$b)),
+    ci_lower = exp(model$ci.lb),
+    ci_upper = exp(model$ci.ub),
+    p_value = model$pval,
+    tau2 = model$tau2,
+    i2 = model$I2,
+    q_p_value = model$QEp
+  )
+}
+```
+
+# Random-effects meta-analyses
+
+```{r pooled-by-outcome}
+pooled_by_outcome <- primary_dat %>%
+  group_by(outcome_family) %>%
+  filter(n() >= 2) %>%
+  group_split() %>%
+  map_dfr(function(df) {
+    out <- as.character(unique(df$outcome_family))
+    summarise_model(
+      data = df,
+      analysis_label = out,
+      supplement = "All",
+      outcome = out,
+      followup = "All"
+    )
+  }) %>%
+  arrange(outcome_family)
+
+pooled_by_outcome
+```
+
+```{r pooled-by-outcome-followup}
+pooled_by_outcome_followup <- primary_dat %>%
+  group_by(outcome_family, followup_group) %>%
+  filter(n() >= 2) %>%
+  group_split() %>%
+  map_dfr(function(df) {
+    out <- as.character(unique(df$outcome_family))
+    follow <- as.character(unique(df$followup_group))
+    summarise_model(
+      data = df,
+      analysis_label = paste(out, follow, sep = " — "),
+      supplement = "All",
+      outcome = out,
+      followup = follow
+    )
+  }) %>%
+  arrange(outcome_family, followup_group)
+
+pooled_by_outcome_followup
+```
+
+```{r pooled-by-supplement-outcome}
+pooled_by_supplement_outcome <- primary_dat %>%
+  group_by(supplement_type, outcome_family) %>%
+  filter(n() >= 2) %>%
+  group_split() %>%
+  map_dfr(function(df) {
+    supp <- as.character(unique(df$supplement_type))
+    out <- as.character(unique(df$outcome_family))
+    summarise_model(
+      data = df,
+      analysis_label = paste(supp, out, sep = " — "),
+      supplement = supp,
+      outcome = out,
+      followup = "All"
+    )
+  }) %>%
+  arrange(supplement_type, outcome_family)
+
+pooled_by_supplement_outcome
+```
+
+# Exploratory multilevel model
+
+```{r exploratory-multilevel}
+exploratory_dat <- primary_dat %>%
+  filter(!is.na(parent_trial_id), !is.na(outcome_family), !is.na(unique_effect_id))
+
+exploratory_multilevel_model <- metafor::rma.mv(
+  yi = yi,
+  V = vi,
+  random = ~ 1 | parent_trial_id/outcome_family/unique_effect_id,
+  data = exploratory_dat,
+  method = "REML"
+)
+
+exploratory_multilevel_summary <- tibble(
+  analysis = "Exploratory multilevel all allergic outcomes",
+  k = exploratory_multilevel_model$k,
+  estimate = exp(as.numeric(exploratory_multilevel_model$b)),
+  ci_lower = exp(exploratory_multilevel_model$ci.lb),
+  ci_upper = exp(exploratory_multilevel_model$ci.ub),
+  p_value_model_based = exploratory_multilevel_model$pval
+)
+
+exploratory_multilevel_summary
+```
+
+```{r exploratory-multilevel-robust}
+exploratory_multilevel_robust <- clubSandwich::coef_test(
+  exploratory_multilevel_model,
+  vcov = "CR2",
+  cluster = exploratory_dat$parent_trial_id
+)
+
+exploratory_multilevel_robust
+```
+
+# Format tables
+
+```{r formatted-tables}
+format_meta_table <- function(data) {
+  data %>%
+    mutate(
+      `Pooled effect [95% CI]` = paste0(
+        sprintf("%.2f", estimate),
+        " [",
+        sprintf("%.2f", ci_lower),
+        ", ",
+        sprintf("%.2f", ci_upper),
+        "]"
+      ),
+      `P value` = format_p(p_value),
+      `Tau²` = sprintf("%.4f", tau2),
+      `I²` = paste0(sprintf("%.1f", i2), "%"),
+      `Q-test P` = format_p(q_p_value)
+    )
+}
+
+table_outcome <- pooled_by_outcome %>%
+  format_meta_table() %>%
+  transmute(
+    `Outcome family` = outcome_family,
+    k,
+    `Pooled effect [95% CI]`,
+    `P value`,
+    `Tau²`,
+    `I²`,
+    `Q-test P`
+  )
+
+table_outcome_followup <- pooled_by_outcome_followup %>%
+  format_meta_table() %>%
+  transmute(
+    `Outcome family` = outcome_family,
+    `Follow-up` = followup_group,
+    k,
+    `Pooled effect [95% CI]`,
+    `P value`,
+    `Tau²`,
+    `I²`,
+    `Q-test P`
+  )
+
+table_supplement_outcome <- pooled_by_supplement_outcome %>%
+  format_meta_table() %>%
+  transmute(
+    `Supplement type` = supplement_type,
+    `Outcome family` = outcome_family,
+    k,
+    `Pooled effect [95% CI]`,
+    `P value`,
+    `Tau²`,
+    `I²`,
+    `Q-test P`
+  )
+
+table_multilevel <- exploratory_multilevel_summary %>%
+  mutate(
+    `Pooled effect [95% CI]` = paste0(
+      sprintf("%.2f", estimate),
+      " [",
+      sprintf("%.2f", ci_lower),
+      ", ",
+      sprintf("%.2f", ci_upper),
+      "]"
+    ),
+    `Model-based P value` = format_p(p_value_model_based)
+  ) %>%
+  transmute(
+    Analysis = analysis,
+    k,
+    `Pooled effect [95% CI]`,
+    `Model-based P value`
+  )
+```
+
+```{r show-tables}
+table_outcome
+table_outcome_followup
+table_supplement_outcome
+table_multilevel
+```
+
+# Summary forest plot function
+
+```{r summary-forest-function}
+make_pooled_summary_forest <- function(summary_data,
+                                       title_text,
+                                       subtitle_text = NULL,
+                                       sort_by = c("outcome", "effect")) {
+
+  sort_by <- match.arg(sort_by)
+
+  plot_data <- summary_data %>%
+    filter(
+      !is.na(estimate),
+      !is.na(ci_lower),
+      !is.na(ci_upper),
+      estimate > 0,
+      ci_lower > 0,
+      ci_upper > 0
+    ) %>%
+    mutate(
+      effect_log = log10(estimate),
+      lower_log = log10(ci_lower),
+      upper_log = log10(ci_upper),
+      estimate_ci_text = paste0(
+        sprintf("%.2f", estimate),
+        " [",
+        sprintf("%.2f", ci_lower),
+        ", ",
+        sprintf("%.2f", ci_upper),
+        "]"
+      ),
+      p_text = format_p(p_value),
+      i2_text = if_else(is.na(i2), "NR", paste0(sprintf("%.1f", i2), "%")),
+      tau2_text = if_else(is.na(tau2), "NR", sprintf("%.4f", tau2)),
+      q_text = format_p(q_p_value),
+      k_text = as.character(k),
+      supplement_type = if_else(is.na(supplement_type), "", supplement_type),
+      outcome_family = if_else(is.na(outcome_family), "", outcome_family),
+      followup_group = if_else(is.na(followup_group), "", followup_group),
+      analysis_label = stringr::str_wrap(analysis_label, width = 45)
+    )
+
+  if (sort_by == "effect") {
+    plot_data <- plot_data %>% arrange(estimate)
+  } else {
+    plot_data <- plot_data %>% arrange(outcome_family, supplement_type, followup_group)
+  }
+
+  plot_data <- plot_data %>% mutate(y = row_number())
+
+  forest_min <- min(plot_data$lower_log, na.rm = TRUE)
+  forest_max <- max(plot_data$upper_log, na.rm = TRUE)
+  forest_min <- min(forest_min, log10(0.5))
+  forest_max <- max(forest_max, log10(2))
+
+  forest_pad <- 0.12 * (forest_max - forest_min)
+  forest_left <- forest_min - forest_pad
+  forest_right <- forest_max + forest_pad
+
+  x_analysis <- forest_left - 4.70
+  x_supp     <- forest_left - 2.15
+  x_outcome  <- forest_left - 1.25
+  x_followup <- forest_left - 0.30
+  x_k        <- forest_right + 0.35
+  x_est      <- forest_right + 0.85
+  x_p        <- forest_right + 1.75
+  x_i2       <- forest_right + 2.25
+  x_tau2     <- forest_right + 2.85
+  x_q        <- forest_right + 3.55
+
+  x_min_plot <- x_analysis
+  x_max_plot <- x_q + 0.35
+  header_y <- max(plot_data$y) + 0.75
+
+  candidate_breaks <- c(0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20)
+  candidate_log_breaks <- log10(candidate_breaks)
+
+  axis_breaks <- candidate_breaks[
+    candidate_log_breaks >= forest_left &
+      candidate_log_breaks <= forest_right
+  ]
+
+  axis_log_breaks <- log10(axis_breaks)
+
+  p <- ggplot(plot_data, aes(y = y)) +
+    geom_hline(
+      yintercept = plot_data$y,
+      linewidth = 0.15,
+      alpha = 0.08
+    ) +
+    annotate(
+      "rect",
+      xmin = forest_left,
+      xmax = forest_right,
+      ymin = 0.5,
+      ymax = header_y - 0.25,
+      alpha = 0.03
+    ) +
+    geom_segment(
+      aes(x = 0, xend = 0, y = 0.5, yend = header_y - 0.25),
+      linetype = "dashed",
+      linewidth = 0.5
+    ) +
+    geom_segment(
+      aes(x = lower_log, xend = upper_log, yend = y),
+      linewidth = 0.65
+    ) +
+    geom_point(
+      aes(x = effect_log, size = k),
+      shape = 18,
+      alpha = 0.90
+    ) +
+    geom_text(aes(x = x_analysis, label = analysis_label), hjust = 0, size = 3.0, lineheight = 0.92) +
+    geom_text(aes(x = x_supp, label = supplement_type), hjust = 0, size = 2.85) +
+    geom_text(aes(x = x_outcome, label = outcome_family), hjust = 0, size = 2.85) +
+    geom_text(aes(x = x_followup, label = followup_group), hjust = 0, size = 2.85) +
+    geom_text(aes(x = x_k, label = k_text), hjust = 0, size = 2.85) +
+    geom_text(aes(x = x_est, label = estimate_ci_text), hjust = 0, size = 2.85) +
+    geom_text(aes(x = x_p, label = p_text), hjust = 0, size = 2.85) +
+    geom_text(aes(x = x_i2, label = i2_text), hjust = 0, size = 2.85) +
+    geom_text(aes(x = x_tau2, label = tau2_text), hjust = 0, size = 2.85) +
+    geom_text(aes(x = x_q, label = q_text), hjust = 0, size = 2.85) +
+    annotate("text", x = x_analysis, y = header_y, label = "Analysis", hjust = 0, fontface = "bold", size = 3.1) +
+    annotate("text", x = x_supp, y = header_y, label = "Supplement", hjust = 0, fontface = "bold", size = 3.1) +
+    annotate("text", x = x_outcome, y = header_y, label = "Outcome", hjust = 0, fontface = "bold", size = 3.1) +
+    annotate("text", x = x_followup, y = header_y, label = "Follow-up", hjust = 0, fontface = "bold", size = 3.1) +
+    annotate("text", x = mean(c(forest_left, forest_right)), y = header_y, label = "Pooled effect", hjust = 0.5, fontface = "bold", size = 3.1) +
+    annotate("text", x = x_k, y = header_y, label = "k", hjust = 0, fontface = "bold", size = 3.1) +
+    annotate("text", x = x_est, y = header_y, label = "Effect [95% CI]", hjust = 0, fontface = "bold", size = 3.1) +
+    annotate("text", x = x_p, y = header_y, label = "P", hjust = 0, fontface = "bold", size = 3.1) +
+    annotate("text", x = x_i2, y = header_y, label = "I²", hjust = 0, fontface = "bold", size = 3.1) +
+    annotate("text", x = x_tau2, y = header_y, label = "Tau²", hjust = 0, fontface = "bold", size = 3.1) +
+    annotate("text", x = x_q, y = header_y, label = "Q-test P", hjust = 0, fontface = "bold", size = 3.1) +
+    scale_x_continuous(
+      limits = c(x_min_plot, x_max_plot),
+      breaks = axis_log_breaks,
+      labels = axis_breaks,
+      expand = c(0, 0)
+    ) +
+    scale_y_continuous(
+      limits = c(0.5, header_y + 0.35),
+      breaks = NULL,
+      expand = c(0, 0)
+    ) +
+    scale_size_continuous(range = c(3.0, 6.5), guide = "none") +
+    labs(
+      title = title_text,
+      subtitle = subtitle_text,
+      x = "Pooled relative effect estimate, log scale",
+      y = NULL,
+      caption = "Each row is a separate random-effects meta-analysis. Point size reflects the number of included effect sizes."
+    ) +
+    theme_minimal(base_size = 11) +
+    theme(
+      panel.grid.major.y = element_blank(),
+      panel.grid.minor = element_blank(),
+      panel.grid.major.x = element_line(linewidth = 0.25, alpha = 0.4),
+      axis.text.y = element_blank(),
+      axis.ticks.y = element_blank(),
+      plot.title = element_text(face = "bold", size = 16),
+      plot.subtitle = element_text(size = 10),
+      plot.caption = element_text(size = 8, hjust = 0),
+      plot.margin = margin(10, 20, 10, 20),
+      plot.background = element_rect(fill = "white", color = NA),
+      panel.background = element_rect(fill = "white", color = NA)
+    )
+
+  list(plot = p, plot_data = plot_data)
+}
+```
+
+# Summary forest plots
+
+```{r plot-outcome-summary, fig.width=18, fig.height=8}
+plot_outcome_summary <- make_pooled_summary_forest(
+  summary_data = pooled_by_outcome,
+  title_text = "Summary forest plot: pooled estimates by outcome family",
+  subtitle_text = "Random-effects models fitted separately for each outcome family",
+  sort_by = "outcome"
+)
+
+plot_outcome_summary$plot
+
+ggsave(
+  filename = file.path(output_dir, "figures", "summary_forest_by_outcome_family.png"),
+  plot = plot_outcome_summary$plot,
+  width = 20,
+  height = max(7, 0.55 * nrow(plot_outcome_summary$plot_data) + 3.2),
+  dpi = 300,
+  limitsize = FALSE,
+  bg = "white"
+)
+```
+
+```{r plot-outcome-followup-summary, fig.width=20, fig.height=12}
+plot_outcome_followup_summary <- make_pooled_summary_forest(
+  summary_data = pooled_by_outcome_followup,
+  title_text = "Summary forest plot: pooled estimates by outcome family and follow-up group",
+  subtitle_text = "Each row is a separate follow-up-specific random-effects model",
+  sort_by = "outcome"
+)
+
+plot_outcome_followup_summary$plot
+
+ggsave(
+  filename = file.path(output_dir, "figures", "summary_forest_by_outcome_and_followup.png"),
+  plot = plot_outcome_followup_summary$plot,
+  width = 22,
+  height = max(8, 0.55 * nrow(plot_outcome_followup_summary$plot_data) + 3.2),
+  dpi = 300,
+  limitsize = FALSE,
+  bg = "white"
+)
+```
+
+```{r plot-supplement-outcome-summary, fig.width=20, fig.height=12}
+plot_supplement_outcome_summary <- make_pooled_summary_forest(
+  summary_data = pooled_by_supplement_outcome,
+  title_text = "Summary forest plot: pooled estimates by supplement type and outcome family",
+  subtitle_text = "Each row is a separate supplement-specific random-effects model",
+  sort_by = "outcome"
+)
+
+plot_supplement_outcome_summary$plot
+
+ggsave(
+  filename = file.path(output_dir, "figures", "summary_forest_by_supplement_and_outcome.png"),
+  plot = plot_supplement_outcome_summary$plot,
+  width = 22,
+  height = max(8, 0.55 * nrow(plot_supplement_outcome_summary$plot_data) + 3.2),
+  dpi = 300,
+  limitsize = FALSE,
+  bg = "white"
+)
+```
+
+# Optional study-level forest plot
+
+```{r study-level-forest-function}
+make_study_level_forest <- function(data, outcome = NULL, supplement = NULL, title_text = NULL) {
+  plot_data <- data %>%
+    filter(
+      if (!is.null(outcome)) outcome_family == outcome else TRUE,
+      if (!is.null(supplement)) supplement_type == supplement else TRUE,
+      !is.na(yi),
+      !is.na(sei),
+      !is.na(vi)
+    )
+
+  if (nrow(plot_data) < 2) {
+    stop("At least two computable rows are required for this forest plot.", call. = FALSE)
+  }
+
+  model <- metafor::rma(yi = yi, vi = vi, data = plot_data, method = "REML")
+
+  pooled_row <- tibble(
+    study_label = "Pooled random-effects estimate",
+    supplement_type = "Pooled",
+    followup_group = "All",
+    yi = as.numeric(model$b),
+    sei = model$se,
+    vi = model$se^2,
+    effect_final = exp(as.numeric(model$b)),
+    ci_lower_final = exp(model$ci.lb),
+    ci_upper_final = exp(model$ci.ub),
+    row_type = "Pooled"
+  )
+
+  plot_data2 <- plot_data %>%
+    mutate(
+      row_type = "Study",
+      effect_final = exp(yi),
+      ci_lower_final = exp(yi - 1.96 * sei),
+      ci_upper_final = exp(yi + 1.96 * sei)
+    ) %>%
+    select(
+      study_label,
+      supplement_type,
+      followup_group,
+      yi,
+      sei,
+      vi,
+      effect_final,
+      ci_lower_final,
+      ci_upper_final,
+      row_type
+    ) %>%
+    bind_rows(pooled_row) %>%
+    mutate(
+      label = paste0(
+        study_label,
+        " | ",
+        supplement_type,
+        " | ",
+        followup_group
+      ),
+      y = rev(row_number()),
+      weight = 1 / vi,
+      weight_scaled = if_else(row_type == "Pooled", max(weight, na.rm = TRUE), weight)
+    )
+
+  ggplot(plot_data2, aes(y = y)) +
+    geom_vline(xintercept = 1, linetype = "dashed") +
+    geom_errorbarh(
+      aes(xmin = ci_lower_final, xmax = ci_upper_final),
+      height = 0.15,
+      linewidth = 0.5
+    ) +
+    geom_point(
+      aes(x = effect_final, size = weight_scaled, shape = row_type),
+      alpha = 0.90
+    ) +
+    scale_x_log10() +
+    scale_y_continuous(
+      breaks = plot_data2$y,
+      labels = plot_data2$label
+    ) +
+    scale_size_continuous(range = c(2, 6), guide = "none") +
+    scale_shape_manual(values = c("Study" = 15, "Pooled" = 18), guide = "none") +
+    labs(
+      title = title_text %||% "Study-level forest plot",
+      x = "Relative effect estimate, log scale",
+      y = NULL
+    ) +
+    theme_minimal(base_size = 11) +
+    theme(
+      axis.text.y = element_text(size = 8),
+      plot.title = element_text(face = "bold")
+    )
+}
+```
+
+```{r example-study-level-forest, eval=FALSE}
+make_study_level_forest(
+  data = primary_dat,
+  outcome = "Eczema / atopic dermatitis",
+  supplement = "Probiotic",
+  title_text = "Probiotic supplementation and eczema / atopic dermatitis"
+)
+```
+
+# Export outputs
+
+```{r export-outputs}
+writexl::write_xlsx(
+  list(
+    evidence_summary = evidence_summary,
+    publication_list = publication_list,
+    shared_parent_trials = shared_parent_trials,
+    supplement_counts = supplement_counts,
+    outcome_counts = outcome_counts,
+    followup_counts = followup_counts,
+    evidence_map_counts = evidence_map_data,
+    pooled_by_outcome = pooled_by_outcome,
+    pooled_by_outcome_followup = pooled_by_outcome_followup,
+    pooled_by_supplement_outcome = pooled_by_supplement_outcome,
+    exploratory_multilevel = exploratory_multilevel_summary
+  ),
+  path = file.path(output_dir, "tables", "meta_analysis_outputs.xlsx")
+)
+
+saveRDS(
+  object = list(
+    raw = raw,
+    dat_es = dat_es,
+    primary_dat = primary_dat,
+    pooled_by_outcome = pooled_by_outcome,
+    pooled_by_outcome_followup = pooled_by_outcome_followup,
+    pooled_by_supplement_outcome = pooled_by_supplement_outcome,
+    exploratory_multilevel_model = exploratory_multilevel_model,
+    exploratory_multilevel_summary = exploratory_multilevel_summary
+  ),
+  file = file.path(output_dir, "meta_analysis_objects.rds")
+)
+```
+
+# Session information
+
+```{r session-info}
+sessionInfo()
+```
