@@ -24,7 +24,7 @@ knitr::opts_chunk$set(
   dpi = 300
 )
 
-set.seed(1234)
+set.seed(123)
 ```
 
 # Packages
